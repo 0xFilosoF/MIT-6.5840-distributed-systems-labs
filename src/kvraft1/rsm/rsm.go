@@ -8,15 +8,12 @@ import (
 	"6.5840/raft1"
 	"6.5840/raftapi"
 	"6.5840/tester1"
-
 )
 
 type Op struct {
-	// Your definitions here.
-	// Field names must start with capital letters,
-	// otherwise RPC will break.
+	ID  string
+	Req any
 }
-
 
 // A server (i.e., ../server.go) that wants to replicate itself calls
 // MakeRSM and must implement the StateMachine interface.  This
@@ -32,12 +29,11 @@ type StateMachine interface {
 
 type RSM struct {
 	mu           sync.Mutex
-	me           int
+	pending      map[string]chan any
 	rf           raftapi.Raft
 	applyCh      chan raftapi.ApplyMsg
 	maxraftstate int // snapshot if log grows this big
 	sm           StateMachine
-	// Your definitions here.
 }
 
 // servers[] contains the ports of the set of
@@ -57,7 +53,7 @@ type RSM struct {
 // any long-running work.
 func MakeRSM(servers []*labrpc.ClientEnd, me int, persister *tester.Persister, maxraftstate int, sm StateMachine) *RSM {
 	rsm := &RSM{
-		me:           me,
+		pending:      make(map[string]chan any),
 		maxraftstate: maxraftstate,
 		applyCh:      make(chan raftapi.ApplyMsg),
 		sm:           sm,
@@ -65,6 +61,7 @@ func MakeRSM(servers []*labrpc.ClientEnd, me int, persister *tester.Persister, m
 	if !tester.UseRaftStateMachine {
 		rsm.rf = raft.Make(servers, me, persister, rsm.applyCh)
 	}
+	go rsm.reader()
 	return rsm
 }
 
@@ -72,16 +69,43 @@ func (rsm *RSM) Raft() raftapi.Raft {
 	return rsm.rf
 }
 
+func (rsm *RSM) reader() {
+	for msg := range rsm.applyCh {
+		if !msg.CommandValid {
+			continue
+		}
+
+		op := msg.Command.(Op)
+		reply := rsm.sm.DoOp(op.Req)
+
+		rsm.mu.Lock()
+		ch := rsm.pending[op.ID]
+		rsm.mu.Unlock()
+		if ch != nil {
+			ch <- reply
+		}
+	}
+}
 
 // Submit a command to Raft, and wait for it to be committed.  It
 // should return ErrWrongLeader if client should find new leader and
 // try again.
 func (rsm *RSM) Submit(req any) (rpc.Err, any) {
+	op := Op{ID: tester.Randstring(16), Req: req}
+	ch := make(chan any, 1)
 
-	// Submit creates an Op structure to run a command through Raft;
-	// for example: op := Op{Me: rsm.me, Id: id, Req: req}, where req
-	// is the argument to Submit and id is a unique id for the op.
+	// A fast commit can reach the reader before Start returns.
+	rsm.mu.Lock()
+	rsm.pending[op.ID] = ch
+	rsm.mu.Unlock()
+	defer func() {
+		rsm.mu.Lock()
+		delete(rsm.pending, op.ID)
+		rsm.mu.Unlock()
+	}()
 
-	// your code here
-	return rpc.ErrWrongLeader, nil // i'm dead, try another server.
+	if _, _, leader := rsm.rf.Start(op); !leader {
+		return rpc.ErrWrongLeader, nil
+	}
+	return rpc.OK, <-ch
 }

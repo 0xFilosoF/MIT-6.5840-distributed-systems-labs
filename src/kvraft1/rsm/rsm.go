@@ -2,6 +2,7 @@ package rsm
 
 import (
 	"sync"
+	"time"
 
 	"6.5840/kvsrv1/rpc"
 	"6.5840/labrpc"
@@ -32,6 +33,7 @@ type RSM struct {
 	pending      map[string]chan any
 	rf           raftapi.Raft
 	applyCh      chan raftapi.ApplyMsg
+	done         chan struct{}
 	maxraftstate int // snapshot if log grows this big
 	sm           StateMachine
 }
@@ -56,6 +58,7 @@ func MakeRSM(servers []*labrpc.ClientEnd, me int, persister *tester.Persister, m
 		pending:      make(map[string]chan any),
 		maxraftstate: maxraftstate,
 		applyCh:      make(chan raftapi.ApplyMsg),
+		done:         make(chan struct{}),
 		sm:           sm,
 	}
 	if !tester.UseRaftStateMachine {
@@ -70,6 +73,7 @@ func (rsm *RSM) Raft() raftapi.Raft {
 }
 
 func (rsm *RSM) reader() {
+	defer close(rsm.done)
 	for msg := range rsm.applyCh {
 		if !msg.CommandValid {
 			continue
@@ -104,8 +108,25 @@ func (rsm *RSM) Submit(req any) (rpc.Err, any) {
 		rsm.mu.Unlock()
 	}()
 
-	if _, _, leader := rsm.rf.Start(op); !leader {
+	_, term, leader := rsm.rf.Start(op)
+	if !leader {
 		return rpc.ErrWrongLeader, nil
 	}
-	return rpc.OK, <-ch
+
+	// A new leader may overwrite this entry. While partitioned we
+	// have to wait until Raft learns of the new term.
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case reply := <-ch:
+			return rpc.OK, reply
+		case <-rsm.done:
+			return rpc.ErrWrongLeader, nil
+		case <-ticker.C:
+			if current, leader := rsm.rf.GetState(); !leader || current != term {
+				return rpc.ErrWrongLeader, nil
+			}
+		}
+	}
 }

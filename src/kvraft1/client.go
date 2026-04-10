@@ -1,23 +1,21 @@
 package kvraft
 
 import (
+	"time"
+
 	"6.5840/kvsrv1/rpc"
 	"6.5840/kvtest1"
 	"6.5840/tester1"
 )
 
-
 type Clerk struct {
 	clnt    *tester.Clnt
 	servers []string
-	leader int // last successful leader (index into servers[])
-	// You can add to this struct.
+	leader  int // last successful leader (index into servers[])
 }
 
 func MakeClerk(clnt *tester.Clnt, servers []string) kvtest.IKVClerk {
-	ck := &Clerk{clnt: clnt, servers: servers}
-	// You'll have to add code here.
-	return ck
+	return &Clerk{clnt: clnt, servers: servers}
 }
 
 func (ck *Clerk) Leader() int {
@@ -35,9 +33,17 @@ func (ck *Clerk) Leader() int {
 // must match the declared types of the RPC handler function's
 // arguments. Additionally, reply must be passed as a pointer.
 func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
+	args := rpc.GetArgs{Key: key}
 
-	// You will have to modify this function.
-	return "", 0, ""
+	for {
+		var reply rpc.GetReply
+		ok := ck.clnt.Call(ck.servers[ck.leader], "KVServer.Get", &args, &reply)
+		if ok && (reply.Err == rpc.OK || reply.Err == rpc.ErrNoKey) {
+			return reply.Value, reply.Version, reply.Err
+		}
+		ck.leader = (ck.leader + 1) % len(ck.servers)
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // Put updates key with value only if the version in the
@@ -58,6 +64,15 @@ func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
 // must match the declared types of the RPC handler function's
 // arguments. Additionally, reply must be passed as a pointer.
 func (ck *Clerk) Put(key string, value string, version rpc.Tversion) rpc.Err {
-	// You will have to modify this function.
-	return ""
+	args := rpc.PutArgs{Key: key, Value: value, Version: version}
+
+	for {
+		var reply rpc.PutReply
+		ok := ck.clnt.Call(ck.servers[ck.leader], "KVServer.Put", &args, &reply)
+		if ok && reply.Err != rpc.ErrWrongLeader {
+			return reply.Err
+		}
+		ck.leader = (ck.leader + 1) % len(ck.servers)
+		time.Sleep(10 * time.Millisecond)
+	}
 }

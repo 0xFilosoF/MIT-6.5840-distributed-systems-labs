@@ -1,6 +1,7 @@
 package kvraft
 
 import (
+	"sync/atomic"
 	"time"
 
 	"6.5840/kvsrv1/rpc"
@@ -11,7 +12,7 @@ import (
 type Clerk struct {
 	clnt    *tester.Clnt
 	servers []string
-	leader  int // last successful leader (index into servers[])
+	leader  atomic.Int32 // last successful leader (index into servers[])
 }
 
 func MakeClerk(clnt *tester.Clnt, servers []string) kvtest.IKVClerk {
@@ -19,7 +20,7 @@ func MakeClerk(clnt *tester.Clnt, servers []string) kvtest.IKVClerk {
 }
 
 func (ck *Clerk) Leader() int {
-	return ck.leader
+	return int(ck.leader.Load())
 }
 
 // Get fetches the current value and version for a key.  It returns
@@ -34,14 +35,16 @@ func (ck *Clerk) Leader() int {
 // arguments. Additionally, reply must be passed as a pointer.
 func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
 	args := rpc.GetArgs{Key: key}
+	server := ck.Leader()
 
 	for {
 		var reply rpc.GetReply
-		ok := ck.clnt.Call(ck.servers[ck.leader], "KVServer.Get", &args, &reply)
+		ok := ck.clnt.Call(ck.servers[server], "KVServer.Get", &args, &reply)
 		if ok && (reply.Err == rpc.OK || reply.Err == rpc.ErrNoKey) {
+			ck.leader.Store(int32(server))
 			return reply.Value, reply.Version, reply.Err
 		}
-		ck.leader = (ck.leader + 1) % len(ck.servers)
+		server = (server + 1) % len(ck.servers)
 		time.Sleep(10 * time.Millisecond)
 	}
 }
@@ -65,14 +68,21 @@ func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
 // arguments. Additionally, reply must be passed as a pointer.
 func (ck *Clerk) Put(key string, value string, version rpc.Tversion) rpc.Err {
 	args := rpc.PutArgs{Key: key, Value: value, Version: version}
+	server := ck.Leader()
+	retried := false
 
 	for {
 		var reply rpc.PutReply
-		ok := ck.clnt.Call(ck.servers[ck.leader], "KVServer.Put", &args, &reply)
+		ok := ck.clnt.Call(ck.servers[server], "KVServer.Put", &args, &reply)
 		if ok && reply.Err != rpc.ErrWrongLeader {
+			ck.leader.Store(int32(server))
+			if retried && reply.Err == rpc.ErrVersion {
+				return rpc.ErrMaybe
+			}
 			return reply.Err
 		}
-		ck.leader = (ck.leader + 1) % len(ck.servers)
+		retried = true
+		server = (server + 1) % len(ck.servers)
 		time.Sleep(10 * time.Millisecond)
 	}
 }

@@ -69,12 +69,7 @@ func (rf *Raft) GetState() (int, bool) {
 // after you've implemented snapshots, pass the current snapshot
 // (or nil if there's not yet a snapshot).
 func (rf *Raft) persist() {
-	// Your code here (3C).
-	if rf.persister.ReadSnapshot() != nil {
-		rf.persister.Save(rf.encodePersistState(), rf.persister.ReadSnapshot())
-	} else {
-		rf.persister.Save(rf.encodePersistState(), nil)
-	}
+	rf.persister.Save(rf.encodePersistState(), rf.persister.ReadSnapshot())
 }
 
 func (rf *Raft) encodePersistState() []byte {
@@ -254,7 +249,6 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
-	defer rf.persist()
 
 	reply.Success = false
 
@@ -267,6 +261,7 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 		rf.votedFor = -1
 		rf.currentTerm = args.Term
 		rf.state = Follower
+		rf.persist()
 	}
 
 	if rf.state == Candidate {
@@ -307,7 +302,8 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	for idx, entry := range args.Entries {
 		logIndex := entry.CommandIndex - firstLogIndex
 		if logIndex >= len(rf.logs) || rf.logs[logIndex].CommandTerm != entry.CommandTerm {
-			rf.logs = append([]Entry{}, append(rf.logs[:logIndex], args.Entries[idx:]...)...)
+			rf.logs = append(rf.logs[:logIndex], args.Entries[idx:]...)
+			rf.persist()
 			break
 		}
 	}
@@ -353,6 +349,7 @@ func (rf *Raft) appendEntriesByPeerId(peerId int) {
 			rf.votedFor = -1
 			rf.currentTerm = snapshotReply.Term
 			rf.state = Follower
+			rf.persist()
 			return
 		}
 		if rf.state != Leader || rf.currentTerm != originalTerm {
@@ -383,11 +380,11 @@ func (rf *Raft) appendEntriesByPeerId(peerId int) {
 
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
-	defer rf.persist()
 	if reply.Term > rf.currentTerm {
 		rf.votedFor = -1
 		rf.currentTerm = reply.Term
 		rf.state = Follower
+		rf.persist()
 		return
 	}
 	if rf.state != Leader || rf.currentTerm != originalTerm {

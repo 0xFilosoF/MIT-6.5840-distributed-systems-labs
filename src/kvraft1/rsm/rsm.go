@@ -44,9 +44,7 @@ type RSM struct {
 //
 // me is the index of the current server in servers[].
 //
-// the k/v server should store snapshots through the underlying Raft
-// implementation, which should call persister.SaveStateAndSnapshot() to
-// atomically save the Raft state along with the snapshot.
+// Raft saves the snapshot and the remaining log together.
 // The RSM should snapshot when Raft's saved state exceeds maxraftstate bytes,
 // in order to allow Raft to garbage-collect its log. if maxraftstate is -1,
 // you don't need to snapshot.
@@ -60,6 +58,9 @@ func MakeRSM(servers []*labrpc.ClientEnd, me int, persister *tester.Persister, m
 		applyCh:      make(chan raftapi.ApplyMsg),
 		done:         make(chan struct{}),
 		sm:           sm,
+	}
+	if snapshot := persister.ReadSnapshot(); len(snapshot) > 0 {
+		sm.Restore(snapshot)
 	}
 	if !tester.UseRaftStateMachine {
 		rsm.rf = raft.Make(servers, me, persister, rsm.applyCh)
@@ -75,6 +76,10 @@ func (rsm *RSM) Raft() raftapi.Raft {
 func (rsm *RSM) reader() {
 	defer close(rsm.done)
 	for msg := range rsm.applyCh {
+		if msg.SnapshotValid {
+			rsm.sm.Restore(msg.Snapshot)
+			continue
+		}
 		if !msg.CommandValid {
 			continue
 		}
@@ -87,6 +92,14 @@ func (rsm *RSM) reader() {
 		rsm.mu.Unlock()
 		if ch != nil {
 			ch <- reply
+		}
+
+		// Take the snapshot before applying the next command so its
+		// contents correspond exactly to CommandIndex.
+		if rsm.maxraftstate >= 0 && rsm.rf.PersistBytes() >= rsm.maxraftstate {
+			if snapshot := rsm.sm.Snapshot(); len(snapshot) > 0 {
+				rsm.rf.Snapshot(msg.CommandIndex, snapshot)
+			}
 		}
 	}
 }

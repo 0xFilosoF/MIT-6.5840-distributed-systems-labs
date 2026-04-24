@@ -1,6 +1,8 @@
 package kvraft
 
 import (
+	"bytes"
+
 	"6.5840/kvraft1/rsm"
 	"6.5840/kvsrv1/rpc"
 	"6.5840/labgob"
@@ -9,8 +11,8 @@ import (
 )
 
 type data struct {
-	value   string
-	version rpc.Tversion
+	Value   string
+	Version rpc.Tversion
 }
 
 type KVServer struct {
@@ -26,17 +28,17 @@ func (kv *KVServer) DoOp(req any) any {
 		if !ok {
 			return rpc.GetReply{Err: rpc.ErrNoKey}
 		}
-		return rpc.GetReply{Value: v.value, Version: v.version, Err: rpc.OK}
+		return rpc.GetReply{Value: v.Value, Version: v.Version, Err: rpc.OK}
 
 	case rpc.PutArgs:
 		v, ok := kv.kv[args.Key]
 		if !ok && args.Version != 0 {
 			return rpc.PutReply{Err: rpc.ErrNoKey}
 		}
-		if v.version != args.Version {
+		if v.Version != args.Version {
 			return rpc.PutReply{Err: rpc.ErrVersion}
 		}
-		kv.kv[args.Key] = data{value: args.Value, version: v.version + 1}
+		kv.kv[args.Key] = data{Value: args.Value, Version: v.Version + 1}
 		return rpc.PutReply{Err: rpc.OK}
 
 	default:
@@ -45,12 +47,20 @@ func (kv *KVServer) DoOp(req any) any {
 }
 
 func (kv *KVServer) Snapshot() []byte {
-	// Your code here
-	return nil
+	var buf bytes.Buffer
+	if err := labgob.NewEncoder(&buf).Encode(kv.kv); err != nil {
+		panic(err)
+	}
+	return buf.Bytes()
 }
 
-func (kv *KVServer) Restore(data []byte) {
-	// Your code here
+func (kv *KVServer) Restore(snapshot []byte) {
+	// Decoding into the old map would retain keys absent from the snapshot.
+	var state map[string]data
+	if err := labgob.NewDecoder(bytes.NewReader(snapshot)).Decode(&state); err != nil {
+		panic(err)
+	}
+	kv.kv = state
 }
 
 func (kv *KVServer) Get(args *rpc.GetArgs, reply *rpc.GetReply) {

@@ -16,7 +16,9 @@ type entry struct {
 }
 
 type shard struct {
-	Data map[string]entry // nil if this group doesn't own the shard
+	Num    shardcfg.Tnum // last transfer, retained even after deletion
+	Frozen bool
+	Data   map[string]entry // nil if this group doesn't own the shard
 }
 
 type KVServer struct {
@@ -28,10 +30,18 @@ func newKVServer(gid tester.Tgid) *KVServer {
 	kv := &KVServer{}
 	if gid == shardcfg.Gid1 {
 		for i := range kv.shards {
-			kv.shards[i].Data = make(map[string]entry)
+			kv.shards[i] = shard{Num: shardcfg.NumFirst, Data: make(map[string]entry)}
 		}
 	}
 	return kv
+}
+
+func (kv *KVServer) dataFor(key string) map[string]entry {
+	s := &kv.shards[shardcfg.Key2Shard(key)]
+	if s.Frozen {
+		return nil
+	}
+	return s.Data
 }
 
 // Only the RSM reader touches the shards. Check ownership when the
@@ -39,7 +49,7 @@ func newKVServer(gid tester.Tgid) *KVServer {
 func (kv *KVServer) DoOp(req any) any {
 	switch args := req.(type) {
 	case rpc.GetArgs:
-		data := kv.shards[shardcfg.Key2Shard(args.Key)].Data
+		data := kv.dataFor(args.Key)
 		if data == nil {
 			return rpc.GetReply{Err: rpc.ErrWrongGroup}
 		}
@@ -50,7 +60,7 @@ func (kv *KVServer) DoOp(req any) any {
 		return rpc.GetReply{Value: v.Value, Version: v.Version, Err: rpc.OK}
 
 	case rpc.PutArgs:
-		data := kv.shards[shardcfg.Key2Shard(args.Key)].Data
+		data := kv.dataFor(args.Key)
 		if data == nil {
 			return rpc.PutReply{Err: rpc.ErrWrongGroup}
 		}
@@ -63,6 +73,13 @@ func (kv *KVServer) DoOp(req any) any {
 		}
 		data[args.Key] = entry{Value: args.Value, Version: v.Version + 1}
 		return rpc.PutReply{Err: rpc.OK}
+
+	case shardrpc.FreezeShardArgs:
+		return kv.shards[args.Shard].freeze(args.Num)
+	case shardrpc.InstallShardArgs:
+		return shardrpc.InstallShardReply{Err: kv.shards[args.Shard].install(args.Num, args.State)}
+	case shardrpc.DeleteShardArgs:
+		return shardrpc.DeleteShardReply{Err: kv.shards[args.Shard].delete(args.Num)}
 
 	default:
 		panic("shardgrp: unknown operation")
@@ -101,17 +118,32 @@ func (kv *KVServer) Put(args *rpc.PutArgs, reply *rpc.PutReply) {
 // Freeze the specified shard (i.e., reject future Get/Puts for this
 // shard) and return the key/values stored in that shard.
 func (kv *KVServer) FreezeShard(args *shardrpc.FreezeShardArgs, reply *shardrpc.FreezeShardReply) {
-	// Your code here
+	err, result := kv.rsm.Submit(*args)
+	if err != rpc.OK {
+		reply.Err = err
+		return
+	}
+	*reply = result.(shardrpc.FreezeShardReply)
 }
 
 // Install the supplied state for the specified shard.
 func (kv *KVServer) InstallShard(args *shardrpc.InstallShardArgs, reply *shardrpc.InstallShardReply) {
-	// Your code here
+	err, result := kv.rsm.Submit(*args)
+	if err != rpc.OK {
+		reply.Err = err
+		return
+	}
+	*reply = result.(shardrpc.InstallShardReply)
 }
 
 // Delete the specified shard.
 func (kv *KVServer) DeleteShard(args *shardrpc.DeleteShardArgs, reply *shardrpc.DeleteShardReply) {
-	// Your code here
+	err, result := kv.rsm.Submit(*args)
+	if err != rpc.OK {
+		reply.Err = err
+		return
+	}
+	*reply = result.(shardrpc.DeleteShardReply)
 }
 
 // StartShardServerGrp starts a server for shardgrp `gid`.

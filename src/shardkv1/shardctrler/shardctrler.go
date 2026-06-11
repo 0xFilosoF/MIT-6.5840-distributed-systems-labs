@@ -11,7 +11,10 @@ import (
 	"6.5840/tester1"
 )
 
-const configKey = "config"
+const (
+	configKey = "config"
+	nextKey   = "next"
+)
 
 type ShardCtrler struct {
 	clnt *tester.Clnt
@@ -23,14 +26,22 @@ func MakeShardCtrler(clnt *tester.Clnt) *ShardCtrler {
 	return &ShardCtrler{clnt: clnt, IKVClerk: kvsrv.MakeClerk(clnt, srv)}
 }
 
-// The tester calls InitController() before starting a new
-// controller. In part A, this method doesn't need to do anything. In
-// B and C, this method implements recovery.
+// Complete an interrupted change before accepting a new proposal.
 func (sck *ShardCtrler) InitController() {
+	current := sck.Query()
+	if current == nil {
+		return
+	}
+	next := sck.readConfig(nextKey)
+	if next.Num == current.Num+1 {
+		sck.finish(current, next)
+	}
 }
 
-// Version zero makes a repeated initialization harmless.
+// Both keys start at version one and advance once per configuration.
+// Publish the first route only after the next key is initialized.
 func (sck *ShardCtrler) InitConfig(cfg *shardcfg.ShardConfig) {
+	sck.Put(nextKey, cfg.String(), 0)
 	sck.Put(configKey, cfg.String(), 0)
 }
 
@@ -39,6 +50,18 @@ func (sck *ShardCtrler) ChangeConfigTo(next *shardcfg.ShardConfig) {
 	if current == nil || next.Num != current.Num+1 {
 		return
 	}
+	// Record the destination before freezing any shard. A replacement
+	// controller can now repeat the transfers from the beginning.
+	err := sck.Put(nextKey, next.String(), rpc.Tversion(current.Num))
+	if err != rpc.OK {
+		if err != rpc.ErrMaybe || sck.readConfig(nextKey).String() != next.String() {
+			return
+		}
+	}
+	sck.finish(current, next)
+}
+
+func (sck *ShardCtrler) finish(current, next *shardcfg.ShardConfig) {
 	for i, src := range current.Shards {
 		dst := next.Shards[i]
 		if src == dst {
@@ -62,6 +85,11 @@ func (sck *ShardCtrler) move(id shardcfg.Tshid, num shardcfg.Tnum, from, to *sha
 		state, err = from.FreezeShard(id, num)
 		return err
 	})
+	if err == rpc.ErrVersion {
+		// Deletion follows installation. A previous controller already
+		// finished this shard, so there is no state left to copy.
+		return true
+	}
 	if err != rpc.OK {
 		return false
 	}
@@ -91,7 +119,11 @@ func (sck *ShardCtrler) retry(num shardcfg.Tnum, call func() rpc.Err) rpc.Err {
 
 // Query returns an independent copy of the last published configuration.
 func (sck *ShardCtrler) Query() *shardcfg.ShardConfig {
-	value, _, err := sck.Get(configKey)
+	return sck.readConfig(configKey)
+}
+
+func (sck *ShardCtrler) readConfig(key string) *shardcfg.ShardConfig {
+	value, _, err := sck.Get(key)
 	if err == rpc.ErrNoKey {
 		return nil
 	}

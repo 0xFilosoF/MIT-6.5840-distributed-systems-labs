@@ -57,5 +57,18 @@ func TestRecoveryBeforePublication(t *testing.T) {
 	if cfg := old.Query(); cfg.Num != 3 || cfg.Shards[shardcfg.Key2Shard(key)] != first {
 		t.Fatalf("delayed publication changed the current configuration: %v", cfg)
 	}
+	// A controller that lost its own publication must stop its old
+	// join/leave loop, even if it reads a fresh configuration.
+	ts.join(old, second, ts.Group(second).SrvNames())
+	if cfg := old.Query(); cfg.Num != 3 {
+		t.Fatalf("superseded controller started a new change: %v", cfg)
+	}
+	ts.CheckGet(ck, key, "after", 2)
+
+	old.InitController()
+	ts.join(old, second, ts.Group(second).SrvNames())
+	if cfg := old.Query(); cfg.Num != 4 || !cfg.IsMember(second) {
+		t.Fatalf("reinitialized controller could not join: %v", cfg)
+	}
 	ts.CheckGet(ck, key, "after", 2)
 }

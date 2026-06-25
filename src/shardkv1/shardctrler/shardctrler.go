@@ -1,6 +1,7 @@
 package shardctrler
 
 import (
+	"sync/atomic"
 	"time"
 
 	"6.5840/kvsrv1"
@@ -19,6 +20,7 @@ const (
 type ShardCtrler struct {
 	clnt *tester.Clnt
 	kvtest.IKVClerk
+	superseded atomic.Bool
 }
 
 func MakeShardCtrler(clnt *tester.Clnt) *ShardCtrler {
@@ -28,12 +30,15 @@ func MakeShardCtrler(clnt *tester.Clnt) *ShardCtrler {
 
 // Complete an interrupted change before accepting a new proposal.
 func (sck *ShardCtrler) InitController() {
-	current := sck.Query()
-	if current == nil {
+	sck.superseded.Store(false)
+	// Read the proposal first. If another controller has since published
+	// it (or a later one), there is no work left for this recovery.
+	next := sck.readConfig(nextKey)
+	if next == nil {
 		return
 	}
-	next := sck.readConfig(nextKey)
-	if next.Num == current.Num+1 {
+	current := sck.Query()
+	if current != nil && next.Num == current.Num+1 {
 		sck.finish(current, next)
 	}
 }
@@ -46,22 +51,37 @@ func (sck *ShardCtrler) InitConfig(cfg *shardcfg.ShardConfig) {
 }
 
 func (sck *ShardCtrler) ChangeConfigTo(next *shardcfg.ShardConfig) {
+	if sck.superseded.Load() {
+		return
+	}
 	current := sck.Query()
 	if current == nil || next.Num != current.Num+1 {
 		return
 	}
-	// Record the destination before freezing any shard. A replacement
-	// controller can now repeat the transfers from the beginning.
-	err := sck.Put(nextKey, next.String(), rpc.Tversion(current.Num))
-	if err != rpc.OK {
-		if err != rpc.ErrMaybe || sck.readConfig(nextKey).String() != next.String() {
-			return
-		}
+	// Only the winning proposal can start moving shards.
+	if !sck.advance(nextKey, next) {
+		return
 	}
-	sck.finish(current, next)
+	if !sck.finish(current, next) {
+		// Another controller took over our change. Stop this controller's
+		// join/leave loop until it is explicitly initialized again.
+		sck.superseded.Store(true)
+	}
 }
 
-func (sck *ShardCtrler) finish(current, next *shardcfg.ShardConfig) {
+// Each configuration number gets one successful Put per key. A lost
+// reply requires checking which of the competing proposals actually won.
+func (sck *ShardCtrler) advance(key string, next *shardcfg.ShardConfig) bool {
+	value := next.String()
+	err := sck.Put(key, value, rpc.Tversion(next.Num-1))
+	if err == rpc.ErrMaybe {
+		stored, _, err := sck.Get(key)
+		return err == rpc.OK && stored == value
+	}
+	return err == rpc.OK
+}
+
+func (sck *ShardCtrler) finish(current, next *shardcfg.ShardConfig) bool {
 	for i, src := range current.Shards {
 		dst := next.Shards[i]
 		if src == dst {
@@ -70,12 +90,12 @@ func (sck *ShardCtrler) finish(current, next *shardcfg.ShardConfig) {
 		from := shardgrp.MakeClerk(sck.clnt, current.Groups[src])
 		to := shardgrp.MakeClerk(sck.clnt, next.Groups[dst])
 		if !sck.move(shardcfg.Tshid(i), next.Num, from, to) {
-			return
+			return false
 		}
 	}
 	// Until every shard is installed the old configuration still routes
 	// all the keys that aren't moving.
-	sck.Put(configKey, next.String(), rpc.Tversion(current.Num))
+	return sck.advance(configKey, next)
 }
 
 func (sck *ShardCtrler) move(id shardcfg.Tshid, num shardcfg.Tnum, from, to *shardgrp.Clerk) bool {
@@ -87,8 +107,8 @@ func (sck *ShardCtrler) move(id shardcfg.Tshid, num shardcfg.Tnum, from, to *sha
 	})
 	if err == rpc.ErrVersion {
 		// Deletion follows installation. A previous controller already
-		// finished this shard, so there is no state left to copy.
-		return true
+		// finished this shard. Continue only while the change is pending.
+		return sck.Query().Num < num
 	}
 	if err != rpc.OK {
 		return false
@@ -106,14 +126,11 @@ func (sck *ShardCtrler) move(id shardcfg.Tshid, num shardcfg.Tnum, from, to *sha
 
 func (sck *ShardCtrler) retry(num shardcfg.Tnum, call func() rpc.Err) rpc.Err {
 	for {
-		if err := call(); err != rpc.ErrWrongLeader {
+		err := call()
+		if err != rpc.ErrWrongLeader || sck.Query().Num >= num {
 			return err
 		}
-		// A group may have left while its servers were unreachable.
 		time.Sleep(25 * time.Millisecond)
-		if sck.Query().Num >= num {
-			return rpc.ErrVersion
-		}
 	}
 }
 

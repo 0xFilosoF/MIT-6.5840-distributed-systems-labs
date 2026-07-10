@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"6.5840/kvsrv1/rpc"
+	"6.5840/shardkv1/shardgrp"
 	"6.5840/tester1"
 )
 
@@ -33,4 +34,40 @@ func TestPutAfterOwnerExits(t *testing.T) {
 		t.Fatalf("stale write at new owner: %v", err)
 	}
 	ts.CheckGet(ck, key, "second", 2)
+}
+
+type losePutReply struct {
+	*tester.Clnt
+	afterCommit func()
+}
+
+func (c *losePutReply) Call(server, method string, args, reply any) bool {
+	ok := c.Clnt.Call(server, method, args, reply)
+	if ok && method == "KVServer.Put" && reply.(*rpc.PutReply).Err == rpc.OK {
+		c.afterCommit()
+		*reply.(*rpc.PutReply) = rpc.PutReply{}
+		return false
+	}
+	return ok
+}
+
+func TestLostPutReplyDuringMove(t *testing.T) {
+	ts := MakeTest(t, "Test (5C): move a shard after losing a Put reply", true)
+	defer ts.Cleanup()
+	first := ts.setupKVService()
+	ck := MakeClerk(ts.Config.MakeClient(), ts.makeShardCtrler()).(*Clerk)
+	ck.refresh()
+
+	// Deliver the write to the real group. Move the shard before letting
+	// the clerk learn that the reply was lost.
+	transport := &losePutReply{Clnt: ck.clnt, afterCommit: func() {
+		if !ts.joinGroups(ts.ShardCtrler(), []tester.Tgid{ts.newGid()}) {
+			t.Fatal("join failed")
+		}
+	}}
+	ck.rcks[first] = shardgrp.MakeClerk(transport, ts.Group(first).SrvNames())
+	if err := ck.Put("moved", "value", 0); err != rpc.ErrMaybe {
+		t.Fatalf("ambiguous write returned %v", err)
+	}
+	ts.CheckGet(ck, "moved", "value", 1)
 }

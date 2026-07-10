@@ -6,17 +6,21 @@ import (
 	"6.5840/kvsrv1/rpc"
 	"6.5840/shardkv1/shardcfg"
 	"6.5840/shardkv1/shardgrp/shardrpc"
-	"6.5840/tester1"
 )
 
+// Caller sends an RPC and reports whether a reply was delivered.
+type Caller interface {
+	Call(server, method string, args, reply any) bool
+}
+
 type Clerk struct {
-	*tester.Clnt
+	clnt    Caller
 	servers []string
 	leader  atomic.Int32
 }
 
-func MakeClerk(clnt *tester.Clnt, servers []string) *Clerk {
-	return &Clerk{Clnt: clnt, servers: servers}
+func MakeClerk(clnt Caller, servers []string) *Clerk {
+	return &Clerk{clnt: clnt, servers: servers}
 }
 
 func (ck *Clerk) Leader() int {
@@ -30,7 +34,7 @@ func (ck *Clerk) call(method string, args, reply any, err *rpc.Err) (retried boo
 	for i := range ck.servers {
 		server := (first + i) % len(ck.servers)
 		*err = ""
-		if ck.Call(ck.servers[server], "KVServer."+method, args, reply) && *err != rpc.ErrWrongLeader {
+		if ck.clnt.Call(ck.servers[server], "KVServer."+method, args, reply) && *err != rpc.ErrWrongLeader {
 			ck.leader.Store(int32(server))
 			return i > 0
 		}

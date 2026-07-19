@@ -4,6 +4,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"6.5840/kvraft1"
 	"6.5840/kvsrv1"
 	"6.5840/kvsrv1/rpc"
 	"6.5840/kvtest1"
@@ -26,6 +27,12 @@ type ShardCtrler struct {
 func MakeShardCtrler(clnt *tester.Clnt) *ShardCtrler {
 	srv := tester.ServerName(tester.GRP0, 0)
 	return &ShardCtrler{clnt: clnt, IKVClerk: kvsrv.MakeClerk(clnt, srv)}
+}
+
+// MakeReplicatedShardCtrler stores both configurations in a dedicated
+// KV Raft group. All controllers and clerks must use the same group.
+func MakeReplicatedShardCtrler(clnt *tester.Clnt, servers []string) *ShardCtrler {
+	return &ShardCtrler{clnt: clnt, IKVClerk: kvraft.MakeClerk(clnt, servers)}
 }
 
 // Complete an interrupted change before accepting a new proposal.

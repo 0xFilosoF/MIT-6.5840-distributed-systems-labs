@@ -5,6 +5,7 @@ import (
 
 	"6.5840/kvraft1"
 	"6.5840/kvsrv1/rpc"
+	"6.5840/kvtest1"
 	"6.5840/shardkv1/shardcfg"
 	"6.5840/shardkv1/shardctrler"
 	"6.5840/tester1"
@@ -21,6 +22,10 @@ func TestReplicatedConfig5D(t *testing.T) {
 	controller := func() *shardctrler.ShardCtrler {
 		return shardctrler.MakeReplicatedShardCtrler(cfg.MakeClient(), store.SrvNames())
 	}
+	client := func() kvtest.IKVClerk {
+		clnt := cfg.MakeClient()
+		return &kvtest.TestClerk{IKVClerk: MakeClerk(clnt, controller()), Clnt: clnt, Cfg: cfg}
+	}
 	first, second := shardcfg.Gid1, shardcfg.Gid1+1
 	cfg.MakeGroupStart("shardgrp1d", nil, first, NSRV)
 	cfg.MakeGroupStart("shardgrp1d", nil, second, NSRV)
@@ -30,7 +35,7 @@ func TestReplicatedConfig5D(t *testing.T) {
 	admin.InitConfig(initial)
 
 	const key = "moved"
-	ck := MakeClerk(cfg.MakeClient(), controller())
+	ck := client()
 	if err := ck.Put(key, "before", 0); err != rpc.OK {
 		t.Fatal(err)
 	}
@@ -54,5 +59,31 @@ func TestReplicatedConfig5D(t *testing.T) {
 	}
 	if err := ck.Put(key, "after", 1); err != rpc.OK {
 		t.Fatal(err)
+	}
+
+	// Bring back the old peer. On the way back to the first group, lose
+	// the current configuration leader between the two versioned Puts.
+	if err := store.StartServer(leader); err != nil {
+		t.Fatal(err)
+	}
+	store.ConnectOne(leader)
+	back := next.Copy()
+	back.LeaveBalance([]tester.Tgid{second})
+	writer := replacement.IKVClerk.(*kvraft.Clerk)
+	pause := &pauseBeforePublish{IKVClerk: writer, resume: func() {
+		store.ShutdownServer(writer.Leader())
+		recovering := controller()
+		recovering.InitController()
+		if got := recovering.Query(); got.String() != back.String() {
+			t.Fatalf("lost pending configuration on failover: %v", got)
+		}
+	}}
+	replacement.IKVClerk = pause
+	replacement.ChangeConfigTo(back)
+	if pause.writes != 2 {
+		t.Fatalf("expected a proposal and publication, got %d writes", pause.writes)
+	}
+	if value, version, err := client().Get(key); err != rpc.OK || value != "after" || version != 2 {
+		t.Fatalf("key after recovery: %q, %d, %v", value, version, err)
 	}
 }

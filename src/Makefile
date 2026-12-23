@@ -36,8 +36,7 @@ rsm1: .FORCE check-version rsm1-build
 shardkv: .FORCE check-version shardkv-build
 	cd shardkv1; go test -timeout 15m $(VERB) $(RACE) $(RUN) $(RAFT)
 
-shardkv-build: .FORCE check-version
-	go build $(RACE) -o main/kvsrv1d main/kvsrv1d.go
+shardkv-build: .FORCE check-version kvsrv1-build kvraft1-build
 	go build $(RACE) -o main/shardgrp1d main/shardgrp1d.go
 
 mr: .FORCE check-version mr-build

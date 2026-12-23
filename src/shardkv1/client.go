@@ -1,59 +1,109 @@
 package shardkv
 
-//
-// client code to talk to a sharded key/value service.
-//
-// the client uses the shardctrler to query for the current
-// configuration and find the assignment of shards (keys) to groups,
-// and then talks to the group that holds the key's shard.
-//
-
 import (
-	"6.5840/shardkv1/shardgrp"
+	"slices"
+	"sync"
+	"time"
 
 	"6.5840/kvsrv1/rpc"
 	"6.5840/kvtest1"
+	"6.5840/shardkv1/shardcfg"
 	"6.5840/shardkv1/shardctrler"
+	"6.5840/shardkv1/shardgrp"
 	"6.5840/tester1"
 )
 
 type Clerk struct {
 	clnt *tester.Clnt
 	sck  *shardctrler.ShardCtrler
-	rcks   map[tester.Tgid]*shardgrp.Clerk
-	// You will have to modify this struct.
+
+	mu   sync.Mutex
+	cfg  *shardcfg.ShardConfig
+	rcks map[tester.Tgid]*shardgrp.Clerk
 }
 
-// The tester calls MakeClerk and passes in a shardctrler so that
-// client can call it's Query method
 func MakeClerk(clnt *tester.Clnt, sck *shardctrler.ShardCtrler) kvtest.IKVClerk {
-	ck := &Clerk{
+	return &Clerk{
 		clnt: clnt,
 		sck:  sck,
+		cfg:  shardcfg.MakeShardConfig(),
+		rcks: make(map[tester.Tgid]*shardgrp.Clerk),
 	}
-	ck.rcks = make(map[tester.Tgid]*shardgrp.Clerk)
-	// You'll have to add code here.
-	return ck
 }
 
 func (ck *Clerk) GetClerk(gid tester.Tgid) (*shardgrp.Clerk, bool) {
+	ck.mu.Lock()
+	defer ck.mu.Unlock()
 	rck, ok := ck.rcks[gid]
 	return rck, ok
 }
 
-
-// Get a key from a shardgrp.  You can use shardcfg.Key2Shard(key) to
-// find the shard responsible for the key and ck.sck.Query() to read
-// the current configuration and lookup the servers in the group
-// responsible for key.  You can make a clerk for that group by
-// calling shardgrp.MakeClerk(ck.clnt, servers).
-func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
-	// You will have to modify this function.
-	return "", 0, ""
+// Don't hold the cache lock while waiting for a controller or a group.
+func (ck *Clerk) refresh() {
+	cfg := ck.sck.Query()
+	ck.mu.Lock()
+	if cfg == nil || cfg.Num <= ck.cfg.Num {
+		ck.mu.Unlock()
+		// A shard can be frozen before its new route is published.
+		time.Sleep(20 * time.Millisecond)
+		return
+	}
+	for gid := range ck.rcks {
+		if !slices.Equal(ck.cfg.Groups[gid], cfg.Groups[gid]) {
+			delete(ck.rcks, gid)
+		}
+	}
+	ck.cfg = cfg
+	ck.mu.Unlock()
 }
 
-// Put a key to a shard group.
+func (ck *Clerk) group(shard shardcfg.Tshid) *shardgrp.Clerk {
+	ck.mu.Lock()
+	defer ck.mu.Unlock()
+	gid, servers, ok := ck.cfg.GidServers(shard)
+	if !ok {
+		return nil
+	}
+	if ck.rcks[gid] == nil {
+		ck.rcks[gid] = shardgrp.MakeClerk(ck.clnt, servers)
+	}
+	return ck.rcks[gid]
+}
+
+func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
+	shard := shardcfg.Key2Shard(key)
+	for ; ; ck.refresh() {
+		group := ck.group(shard)
+		if group == nil {
+			continue
+		}
+		value, version, err := group.Get(key)
+		if err != rpc.ErrWrongLeader && err != rpc.ErrWrongGroup {
+			return value, version, err
+		}
+	}
+}
+
 func (ck *Clerk) Put(key string, value string, version rpc.Tversion) rpc.Err {
-	// You will have to modify this function.
-	return ""
+	shard := shardcfg.Key2Shard(key)
+	uncertain := false
+	for ; ; ck.refresh() {
+		group := ck.group(shard)
+		if group == nil {
+			continue
+		}
+		err := group.Put(key, value, version)
+		switch err {
+		case rpc.ErrWrongGroup:
+			// The old group rejected the write before applying it.
+		case rpc.ErrWrongLeader, rpc.ErrMaybe:
+			// A successful write can move to a new group with its reply lost.
+			uncertain = true
+		default:
+			if uncertain && err == rpc.ErrVersion {
+				return rpc.ErrMaybe
+			}
+			return err
+		}
+	}
 }

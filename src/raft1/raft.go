@@ -69,12 +69,7 @@ func (rf *Raft) GetState() (int, bool) {
 // after you've implemented snapshots, pass the current snapshot
 // (or nil if there's not yet a snapshot).
 func (rf *Raft) persist() {
-	// Your code here (3C).
-	if rf.persister.ReadSnapshot() != nil {
-		rf.persister.Save(rf.encodePersistState(), rf.persister.ReadSnapshot())
-	} else {
-		rf.persister.Save(rf.encodePersistState(), nil)
-	}
+	rf.persister.Save(rf.encodePersistState(), rf.persister.ReadSnapshot())
 }
 
 func (rf *Raft) encodePersistState() []byte {
@@ -152,71 +147,41 @@ func (rf *Raft) Snapshot(index int, snapshot []byte) {
 
 func (rf *Raft) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapshotReply) {
 	rf.mu.Lock()
-
-	if args.Term < rf.currentTerm {
-		reply.Term = rf.currentTerm
-		rf.mu.Unlock()
-		return
-	}
-	reply.Term = rf.currentTerm
+	defer rf.mu.Unlock()
 
 	if args.Term > rf.currentTerm {
 		rf.currentTerm = args.Term
 		rf.votedFor = -1
+		rf.persist()
+	}
+	reply.Term = rf.currentTerm
+	if args.Term < rf.currentTerm {
+		return
 	}
 	rf.state = Follower
-
-	if args.LastIncludedIndex <= rf.lastIncludedIndex {
-		reply.Term = rf.currentTerm
-		rf.mu.Unlock()
-		return
-	}
-
-	rf.lastIncludedIndex = args.LastIncludedIndex
-	rf.lastIncludedTerm = args.LastIncludedTerm
-
-	rf.commitIndex = args.LastIncludedIndex
-	rf.lastApplied = args.LastIncludedIndex
 	rf.lastElectionTime = time.Now()
 
-	if !args.Done {
-		rf.mu.Unlock()
+	// AppendEntries may have caught us up while this RPC was in flight.
+	if !args.Done || args.LastIncludedIndex <= rf.commitIndex {
 		return
 	}
 
-	firstLogIndex := rf.logs[0].CommandIndex
-	lastLogIndex := rf.logs[len(rf.logs)-1].CommandIndex
-	if args.LastIncludedIndex >= firstLogIndex && args.LastIncludedIndex <= lastLogIndex {
-		index := args.LastIncludedIndex - firstLogIndex
-		if rf.logs[index].CommandTerm == args.LastIncludedTerm {
-			rf.logs = append([]Entry{}, rf.logs[index:]...)
-			rf.logs[0].Command = nil
-		} else {
-			rf.logs = []Entry{{
-				CommandIndex: args.LastIncludedIndex,
-				CommandTerm:  args.LastIncludedTerm,
-				Command:      nil,
-			}}
-		}
+	index := args.LastIncludedIndex - rf.logs[0].CommandIndex
+	if index < len(rf.logs) && rf.logs[index].CommandTerm == args.LastIncludedTerm {
+		rf.logs = append([]Entry{}, rf.logs[index:]...)
+		rf.logs[0].Command = nil
 	} else {
 		rf.logs = []Entry{{
 			CommandIndex: args.LastIncludedIndex,
 			CommandTerm:  args.LastIncludedTerm,
-			Command:      nil,
 		}}
 	}
 
+	// Leave lastApplied to commitEntries, the only sender on applyCh.
+	rf.lastIncludedIndex = args.LastIncludedIndex
+	rf.lastIncludedTerm = args.LastIncludedTerm
+	rf.commitIndex = args.LastIncludedIndex
 	rf.persister.Save(rf.encodePersistState(), args.Data)
-
-	newMsg := raftapi.ApplyMsg{
-		SnapshotValid: true,
-		Snapshot:      args.Data,
-		SnapshotTerm:  args.LastIncludedTerm,
-		SnapshotIndex: args.LastIncludedIndex,
-	}
-
-	rf.mu.Unlock()
-	rf.applyCh <- newMsg
 }
 
 // example RequestVote RPC handler.
@@ -254,7 +219,6 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
-	defer rf.persist()
 
 	reply.Success = false
 
@@ -267,6 +231,7 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 		rf.votedFor = -1
 		rf.currentTerm = args.Term
 		rf.state = Follower
+		rf.persist()
 	}
 
 	if rf.state == Candidate {
@@ -277,7 +242,8 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	rf.lastElectionTime = time.Now()
 	firstLogIndex := rf.logs[0].CommandIndex
 	if args.PrevLogIndex < firstLogIndex {
-		reply.ConflictEntryIndex = firstLogIndex
+		// The leader uses this as nextIndex, with the snapshot as its predecessor.
+		reply.ConflictEntryIndex = firstLogIndex + 1
 		return
 	}
 
@@ -307,7 +273,8 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	for idx, entry := range args.Entries {
 		logIndex := entry.CommandIndex - firstLogIndex
 		if logIndex >= len(rf.logs) || rf.logs[logIndex].CommandTerm != entry.CommandTerm {
-			rf.logs = append([]Entry{}, append(rf.logs[:logIndex], args.Entries[idx:]...)...)
+			rf.logs = append(rf.logs[:logIndex], args.Entries[idx:]...)
+			rf.persist()
 			break
 		}
 	}
@@ -353,6 +320,7 @@ func (rf *Raft) appendEntriesByPeerId(peerId int) {
 			rf.votedFor = -1
 			rf.currentTerm = snapshotReply.Term
 			rf.state = Follower
+			rf.persist()
 			return
 		}
 		if rf.state != Leader || rf.currentTerm != originalTerm {
@@ -383,11 +351,11 @@ func (rf *Raft) appendEntriesByPeerId(peerId int) {
 
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
-	defer rf.persist()
 	if reply.Term > rf.currentTerm {
 		rf.votedFor = -1
 		rf.currentTerm = reply.Term
 		rf.state = Follower
+		rf.persist()
 		return
 	}
 	if rf.state != Leader || rf.currentTerm != originalTerm {
@@ -603,9 +571,15 @@ func (rf *Raft) commitEntries() {
 
 		nextIndex := rf.lastApplied + 1
 		if nextIndex <= rf.lastIncludedIndex {
+			msg := raftapi.ApplyMsg{
+				SnapshotValid: true,
+				Snapshot:      rf.persister.ReadSnapshot(),
+				SnapshotTerm:  rf.lastIncludedTerm,
+				SnapshotIndex: rf.lastIncludedIndex,
+			}
 			rf.lastApplied = rf.lastIncludedIndex
 			rf.mu.Unlock()
-			time.Sleep(AppliedInterval)
+			rf.applyCh <- msg
 			continue
 		}
 
